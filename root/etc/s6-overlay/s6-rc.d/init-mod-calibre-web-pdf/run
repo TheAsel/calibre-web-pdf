@@ -1,0 +1,9 @@
+#!/usr/bin/with-contenv bash
+set -e
+
+PATCHER="/usr/local/bin/apply-calibre-web-pdf-patch.py"
+if python3 "$PATCHER"; then
+    echo "[calibre-web-pdf] On-demand PDF patch is ready."
+else
+    echo "[calibre-web-pdf] WARNING: patch did not apply; Calibre-Web will continue without the PDF feature. Check the source compatibility and container logs."
+fi
