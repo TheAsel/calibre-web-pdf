@@ -26,6 +26,14 @@ jobs:
                   username: ${{ github.actor }}
                   password: ${{ secrets.GITHUB_TOKEN }}
 
+            # GHCR requires lowercase repository names; github.repository_owner
+            # keeps the owner's original casing (e.g. "TheAsel").
+            - name: Compute lowercase image reference
+              id: image
+              env:
+                  OWNER: ${{ github.repository_owner }}
+              run: echo "ref=ghcr.io/$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')/calibre-web-pdf:latest" >> "$GITHUB_OUTPUT"
+
             - name: Build and publish mod
               uses: docker/build-push-action@v6
               with:
@@ -33,4 +41,4 @@ jobs:
                   push: true
                   # The Dockerfile only uses FROM scratch + COPY (no RUN), so no QEMU emulation is needed.
                   platforms: linux/amd64,linux/arm64
-                  tags: ghcr.io/${{ github.repository_owner }}/calibre-web-pdf:latest
+                  tags: ${{ steps.image.outputs.ref }}

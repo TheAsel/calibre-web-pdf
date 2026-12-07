@@ -16,7 +16,7 @@ Keep your existing `linuxserver/mods:universal-calibre` mod and append this mod 
 
 ```yaml
 environment:
-    - DOCKER_MODS=linuxserver/mods:universal-calibre|ghcr.io/TheAsel/calibre-web-pdf:latest
+    - DOCKER_MODS=linuxserver/mods:universal-calibre|ghcr.io/theasel/calibre-web-pdf:latest
 ```
 
 Then recreate the service:
