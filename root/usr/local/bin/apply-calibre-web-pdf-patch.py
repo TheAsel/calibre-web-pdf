@@ -114,6 +114,22 @@ def _pdf_sweep_tasks(now):
             del pdf_tasks[task_id]
 
 
+# Benign headless-converter chatter (QtWebEngine GPU probing on a machine
+# without a GPU, CSS-engine notices). Kept out of the displayed stage, but
+# still captured in the error-detail buffer. Extend as new noise appears.
+_PDF_NOISE = (
+    "GPUInfo",
+    "Unable to detect GPU vendor",
+    "QVulkanInstance",
+    "createPlatformVulkanInstance",
+    "QRhiGles2",
+    "WebEngineContext is used before",
+    "No suitable graphics backend found",
+    "libpng warning",
+    "Ignoring CSS rule with invalid selector",
+)
+
+
 def _pdf_read_stream(stream, task, lines):
     # Runs in the worker's own thread. Keeps the most recent converter output
     # line as the task's "stage" and a capped tail of lines for error logs.
@@ -125,6 +141,8 @@ def _pdf_read_stream(stream, task, lines):
             lines.append(line)
             if len(lines) > 200:
                 del lines[:-200]
+            if any(marker in line for marker in _PDF_NOISE):
+                continue
             with pdf_tasks_lock:
                 task["stage"] = line[-160:]
     except Exception:
@@ -421,30 +439,30 @@ route_block = (
     .replace("__MAX_CONCURRENT__", str(MAX_CONCURRENT_CONVERSIONS))
 )
 
-route_re = re.compile(
-    re.escape(route_prefix) + r"(.*?)" + re.escape(route_suffix), re.DOTALL
-)
 
-
-def replace_route_block(path: Path, block: str) -> None:
+def replace_block(path: Path, start: str, end: str, block: str, label: str) -> None:
+    # Replace whatever sits between the two fixed anchors with block. Used so
+    # that changes to generated content (config values, toast UI) are applied
+    # in place when an already-patched container is restarted.
     text = path.read_text(encoding="utf-8")
-    matches = list(route_re.finditer(text))
+    pattern = re.compile(re.escape(start) + r"(.*?)" + re.escape(end), re.DOTALL)
+    matches = list(pattern.finditer(text))
     if len(matches) != 1:
         raise SystemExit(
-            f"Cannot patch {path}: expected download-pdf insertion point not found "
+            f"Cannot patch {path}: expected {label} insertion point not found "
             f"exactly once (found {len(matches)})."
         )
     match = matches[0]
     if match.group(1) == block:
-        print("PDF download route: already patched")
+        print(f"{label}: already patched")
         return
     path.write_text(
         text[: match.start(1)] + block + text[match.end(1) :], encoding="utf-8"
     )
-    print("PDF download route: patched")
+    print(f"{label}: patched")
 
 
-replace_route_block(WEB, route_block)
+replace_block(WEB, route_prefix, route_suffix, route_block, "PDF download route")
 
 detail_anchor = """        entry.audio_entries = []
         for media_format in entry.data:
@@ -645,7 +663,7 @@ toast_ui = """<style>
                 }
                 if (j.status === "converting") {
                     render("converting", j);
-                    pollTimer = setTimeout(poll, 2000);
+                    pollTimer = setTimeout(poll, 1000);
                 } else if (j.status === "done") {
                     stopPolling();
                     if (j.url) {
@@ -737,7 +755,12 @@ toast_ui = """<style>
 })();
 </script>
 """
-replace_once(DETAIL, fullscreen_anchor, fullscreen_anchor + toast_ui, "PDF toast UI")
+# The toast UI is replaced as a block between two stable template anchors so
+# that changes to it (e.g. the poll interval) apply in place on restarts of
+# already-patched containers instead of stacking duplicate copies.
+toast_end_anchor = """<script type="text/javascript">
+"""
+replace_block(DETAIL, fullscreen_anchor, toast_end_anchor, toast_ui, "PDF toast UI")
 
 # Safety net: never leave a non-compiling web.py behind (e.g. after a bad
 # configuration edit). The template patches degrade gracefully on their own,
