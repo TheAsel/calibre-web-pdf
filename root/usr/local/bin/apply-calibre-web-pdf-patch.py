@@ -44,9 +44,9 @@ DETAIL = ROOT / "cps" / "templates" / "detail.html"
 WEB_ORIGINAL = WEB.read_text(encoding="utf-8")
 
 
-def replace_once(path: Path, old: str, new: str, label: str) -> None:
+def replace_once(path: Path, old: str, new: str, label: str, marker: str = "") -> None:
     text = path.read_text(encoding="utf-8")
-    if new in text:
+    if new in text or (marker and marker in text):
         print(f"{label}: already patched")
         return
     count = text.count(old)
@@ -78,8 +78,9 @@ replace_once(
 route_prefix = "    return get_download_link(book_id, book_format, client)\n\n\n"
 route_suffix = "@web.route('/send/<int:book_id>/<book_format>/<int:convert>', methods=[\"POST\"])\n"
 
-# Note: string literals inside this block must not contain backslash escapes;
-# the block is embedded verbatim into web.py.
+# Note: this block is embedded verbatim into web.py. Avoid backslash escapes
+# in its string literals; where one is needed (see the join below), write it
+# double-escaped so the generated code receives the correct escape.
 route_block = """PDF_RATE_LIMIT = "__RATE_LIMIT__"
 PDF_CONVERSION_TIMEOUT = __CONVERSION_TIMEOUT__
 PDF_RETENTION = __PDF_RETENTION__
@@ -87,6 +88,16 @@ PDF_MAX_CONCURRENT = __MAX_CONCURRENT__
 
 pdf_tasks = {}
 pdf_tasks_lock = threading.Lock()
+
+
+def _pdf_escape(text):
+    return (
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
 
 
 def _pdf_sweep_tasks(now):
@@ -103,33 +114,68 @@ def _pdf_sweep_tasks(now):
             del pdf_tasks[task_id]
 
 
-def _pdf_convert_worker(task, converter_path, source_path):
+def _pdf_read_stream(stream, task, lines):
+    # Runs in the worker's own thread. Keeps the most recent converter output
+    # line as the task's "stage" and a capped tail of lines for error logs.
     try:
-        result = subprocess.run(
+        for line in iter(stream.readline, ""):
+            line = line.strip()
+            if not line:
+                continue
+            lines.append(line)
+            if len(lines) > 200:
+                del lines[:-200]
+            with pdf_tasks_lock:
+                task["stage"] = line[-160:]
+    except Exception:
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def _pdf_convert_worker(task, converter_path, source_path):
+    process = None
+    output_lines = []
+    try:
+        process = subprocess.Popen(
             [converter_path, source_path, task["path"]],
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
-            timeout=PDF_CONVERSION_TIMEOUT,
-            check=False,
         )
+        reader = threading.Thread(
+            target=_pdf_read_stream,
+            args=(process.stdout, task, output_lines),
+            name=f"pdf-stage-{task['book_id']}",
+            daemon=True,
+        )
+        reader.start()
+        try:
+            process.wait(timeout=PDF_CONVERSION_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            with pdf_tasks_lock:
+                log.error("PDF conversion timed out for book %s", task["book_id"])
+                task["status"] = "failed"
+                task["error"] = "PDF conversion timed out."
+                task["finished"] = time.monotonic()
+                shutil.rmtree(task["temp_dir"], ignore_errors=True)
+            return
+        reader.join(timeout=2)
         with pdf_tasks_lock:
-            if result.returncode == 0 and os.path.isfile(task["path"]):
+            if process.returncode == 0 and os.path.isfile(task["path"]):
                 task["status"] = "done"
             else:
-                details = (result.stderr or result.stdout or "No converter output")[-2000:]
+                details = "\\n".join(output_lines[-50:])[-2000:] or "No converter output"
                 log.error("PDF conversion failed for book %s: %s", task["book_id"], details)
                 task["status"] = "failed"
                 task["error"] = "PDF conversion failed. Check the Calibre-Web logs for details."
                 shutil.rmtree(task["temp_dir"], ignore_errors=True)
             task["finished"] = time.monotonic()
-    except subprocess.TimeoutExpired:
-        with pdf_tasks_lock:
-            log.error("PDF conversion timed out for book %s", task["book_id"])
-            task["status"] = "failed"
-            task["error"] = "PDF conversion timed out."
-            task["finished"] = time.monotonic()
-            shutil.rmtree(task["temp_dir"], ignore_errors=True)
     except Exception:
         with pdf_tasks_lock:
             log.exception("PDF conversion crashed for book %s", task["book_id"])
@@ -137,6 +183,13 @@ def _pdf_convert_worker(task, converter_path, source_path):
             task["error"] = "PDF conversion failed unexpectedly. Check the Calibre-Web logs."
             task["finished"] = time.monotonic()
             shutil.rmtree(task["temp_dir"], ignore_errors=True)
+    finally:
+        if process is not None and process.poll() is None:
+            try:
+                process.kill()
+                process.wait()
+            except Exception:
+                pass
 
 
 def _pdf_status_page(heading, message, book_id, meta_content=None, download_href=None):
@@ -220,37 +273,50 @@ def download_pdf(book_id):
             task["status"] == "converting"
             or (task["status"] == "done" and os.path.isfile(task["path"]))
         )
-        if not reusable:
+        if reusable:
+            result = {"status": task["status"]}
+            if task["status"] == "done":
+                result["url"] = url_for("web.download_pdf_file", book_id=book_id)
+        else:
             running = sum(1 for t in pdf_tasks.values() if t["status"] == "converting")
             if running >= PDF_MAX_CONCURRENT:
-                return _pdf_status_page(
-                    "Too many conversions running",
-                    "Please wait for the running conversions to finish, then try again.",
+                result = {
+                    "status": "too_many",
+                    "message": "Too many conversions are running. Please wait for them to finish and try again.",
+                }
+            else:
+                temp_dir = tempfile.mkdtemp(prefix="calibre-web-pdf-")
+                task = {
+                    "book_id": book_id,
+                    "status": "converting",
+                    "temp_dir": temp_dir,
+                    "path": os.path.join(temp_dir, f"{book_id}.pdf"),
+                    "title": book.title,
+                    "stage": None,
+                    "error": None,
+                    "started": time.monotonic(),
+                    "finished": None,
+                }
+                pdf_tasks[book_id] = task
+                threading.Thread(
+                    target=_pdf_convert_worker,
+                    args=(task, converter_path, source_path),
+                    name=f"pdf-convert-{book_id}",
+                    daemon=True,
+                ).start()
+                log.info(
+                    "Started PDF conversion for book %s (requested by %s)",
                     book_id,
+                    current_user.name if current_user.is_authenticated else "anonymous",
                 )
-            temp_dir = tempfile.mkdtemp(prefix="calibre-web-pdf-")
-            task = {
-                "book_id": book_id,
-                "status": "converting",
-                "temp_dir": temp_dir,
-                "path": os.path.join(temp_dir, f"{book_id}.pdf"),
-                "title": book.title,
-                "error": None,
-                "started": time.monotonic(),
-                "finished": None,
-            }
-            pdf_tasks[book_id] = task
-            threading.Thread(
-                target=_pdf_convert_worker,
-                args=(task, converter_path, source_path),
-                name=f"pdf-convert-{book_id}",
-                daemon=True,
-            ).start()
-            log.info(
-                "Started PDF conversion for book %s (requested by %s)",
-                book_id,
-                current_user.name if current_user.is_authenticated else "anonymous",
-            )
+                result = {"status": "converting"}
+
+    if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+        return jsonify(result)
+    if result["status"] == "too_many":
+        return _pdf_status_page(
+            "Too many conversions running", result["message"], book_id
+        )
     return redirect(url_for("web.download_pdf_status", book_id=book_id))
 
 
@@ -258,7 +324,7 @@ def download_pdf(book_id):
 @login_required_if_no_ano
 @download_required
 def download_pdf_status(book_id):
-    # Show conversion progress; the browser reloads this page via meta refresh.
+    # No-JavaScript fallback: a self-refreshing page showing conversion state.
     with pdf_tasks_lock:
         _pdf_sweep_tasks(time.monotonic())
         task = pdf_tasks.get(book_id)
@@ -269,9 +335,13 @@ def download_pdf_status(book_id):
                 book_id,
             )
         if task["status"] == "converting":
+            message = "This page refreshes automatically. Large books can take a few minutes."
+            stage = task.get("stage")
+            if stage:
+                message = "Latest: " + _pdf_escape(stage) + "<br>" + message
             return _pdf_status_page(
                 "Converting to PDF&hellip;",
-                "This page refreshes automatically. Large books can take a few minutes.",
+                message,
                 book_id,
                 meta_content="3",
             )
@@ -289,6 +359,27 @@ def download_pdf_status(book_id):
             task["error"] or "PDF conversion failed. Check the Calibre-Web logs.",
             book_id,
         )
+
+
+@web.route("/download-pdf-status-json/<int:book_id>")
+@login_required_if_no_ano
+@download_required
+def download_pdf_status_json(book_id):
+    # JSON variant of the status page, polled by the toast UI.
+    with pdf_tasks_lock:
+        _pdf_sweep_tasks(time.monotonic())
+        task = pdf_tasks.get(book_id)
+        if task is None:
+            return jsonify(status=None)
+        payload = {
+            "status": task["status"],
+            "stage": task.get("stage"),
+            "elapsed": int(time.monotonic() - task["started"]),
+            "error": task.get("error"),
+        }
+        if task["status"] == "done":
+            payload["url"] = url_for("web.download_pdf_file", book_id=book_id)
+    return jsonify(payload)
 
 
 @web.route("/download-pdf-file/<int:book_id>")
@@ -406,7 +497,247 @@ dropdown_patch = """                                        {% for format in ent
                                         {% endif %}
                                     </ul>
 """
-replace_once(DETAIL, dropdown_anchor, dropdown_patch, "PDF dropdown item")
+# The dropdown patch's output is later modified by the data-attribute patch
+# below, so its "new" text is no longer present once everything is applied.
+# The marker detects the patched state in both forms.
+replace_once(
+    DETAIL,
+    dropdown_anchor,
+    dropdown_patch,
+    "PDF dropdown item",
+    marker="PDF (converted from EPUB)",
+)
+
+# The toast UI reads the JSON status endpoint URL from this data attribute.
+# Anchored on the link produced by the dropdown patch above, so it applies to
+# both freshly patched and already-patched templates.
+replace_once(
+    DETAIL,
+    """                                            <li><a href="{{ url_for('web.download_pdf', book_id=entry.id) }}">PDF (converted from EPUB)</a></li>
+""",
+    """                                            <li><a href="{{ url_for('web.download_pdf', book_id=entry.id) }}" data-status-url="{{ url_for('web.download_pdf_status_json', book_id=entry.id) }}">PDF (converted from EPUB)</a></li>
+""",
+    "PDF dropdown data attribute",
+)
+
+# Toast styles and behavior, inserted after the template's last script tag
+# (inside the {% block js %} of the page layout).
+fullscreen_anchor = """<script src="{{ url_for('static', filename='js/fullscreen.js') }}"></script>
+"""
+toast_ui = """<style>
+.cw-pdf-toast { position: fixed; right: 16px; bottom: 16px; z-index: 3000; width: 320px; max-width: calc(100vw - 32px); background: #fff; color: #222; border: 1px solid #ddd; border-radius: 8px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25); padding: 12px 14px; font-size: 13px; }
+.cw-pdf-toast-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+.cw-pdf-toast-title { font-weight: 600; }
+.cw-pdf-toast-close { border: 0; background: none; font-size: 16px; line-height: 1; cursor: pointer; color: #666; padding: 0 2px; }
+.cw-pdf-toast-msg { word-wrap: break-word; }
+.cw-pdf-toast-elapsed { color: #666; font-size: 12px; margin-top: 4px; }
+.cw-pdf-toast-bar { height: 8px; border-radius: 4px; background: #e6e6e6; overflow: hidden; margin-top: 6px; }
+.cw-pdf-toast-bar-fill { height: 100%; border-radius: 4px; background: repeating-linear-gradient(45deg, #337ab7, #337ab7 10px, #5a9bd5 10px, #5a9bd5 20px); animation: cw-pdf-stripes 0.8s linear infinite; }
+@keyframes cw-pdf-stripes { from { background-position: 0 0; } to { background-position: 28px 0; } }
+.cw-pdf-toast a { color: #0b5cad; }
+</style>
+<script>
+(function () {
+    "use strict";
+    var link = document.querySelector("a[data-status-url]");
+    if (!link) {
+        return;
+    }
+    var statusUrl = link.getAttribute("data-status-url");
+    var toast = null;
+    var pollTimer = null;
+    var polling = false;
+    var dismissed = false;
+
+    function part(cls) {
+        return toast.querySelector("." + cls);
+    }
+
+    function ensureToast() {
+        if (toast) {
+            return;
+        }
+        toast = document.createElement("div");
+        toast.className = "cw-pdf-toast";
+        toast.innerHTML =
+            '<div class="cw-pdf-toast-head"><span class="cw-pdf-toast-title">PDF conversion</span>' +
+            '<button type="button" class="cw-pdf-toast-close" aria-label="Dismiss">&times;</button></div>' +
+            '<div class="cw-pdf-toast-msg"></div>' +
+            '<div class="cw-pdf-toast-bar"><div class="cw-pdf-toast-bar-fill"></div></div>' +
+            '<div class="cw-pdf-toast-elapsed"></div>';
+        document.body.appendChild(toast);
+        part("cw-pdf-toast-close").addEventListener("click", function () {
+            dismissed = true;
+            polling = false;
+            if (pollTimer) {
+                clearTimeout(pollTimer);
+                pollTimer = null;
+            }
+            toast.remove();
+            toast = null;
+        });
+    }
+
+    function fmtElapsed(seconds) {
+        var m = Math.floor(seconds / 60);
+        var s = seconds % 60;
+        return "elapsed " + m + ":" + (s < 10 ? "0" : "") + s;
+    }
+
+    function render(state, data) {
+        ensureToast();
+        var msg = part("cw-pdf-toast-msg");
+        var bar = part("cw-pdf-toast-bar");
+        var elapsed = part("cw-pdf-toast-elapsed");
+        bar.style.display = "none";
+        elapsed.style.display = "none";
+        msg.textContent = "";
+        if (state === "converting" || state === "starting") {
+            msg.textContent = state === "starting" ? "Starting conversion\\u2026" : "Converting to PDF\\u2026";
+            if (data && data.stage) {
+                var stage = document.createElement("div");
+                stage.textContent = data.stage;
+                msg.appendChild(document.createElement("br"));
+                msg.appendChild(stage);
+            }
+            bar.style.display = "";
+            if (data && typeof data.elapsed === "number") {
+                elapsed.textContent = fmtElapsed(data.elapsed);
+                elapsed.style.display = "";
+            }
+        } else if (state === "done") {
+            msg.textContent = "PDF ready. The download should start automatically.";
+            if (data && data.url) {
+                var a = document.createElement("a");
+                a.href = data.url;
+                a.textContent = "Download again";
+                msg.appendChild(document.createElement("br"));
+                msg.appendChild(a);
+            }
+        } else if (state === "gone") {
+            msg.textContent = "This conversion is no longer being tracked. Please try again.";
+        } else if (state === "network") {
+            msg.textContent = "Connection problem. Retrying\\u2026";
+        } else {
+            msg.textContent = (data && data.error) || "The conversion could not be completed. Please try again.";
+        }
+    }
+
+    function stopPolling() {
+        polling = false;
+        if (pollTimer) {
+            clearTimeout(pollTimer);
+            pollTimer = null;
+        }
+    }
+
+    function poll() {
+        if (!polling) {
+            return;
+        }
+        fetch(statusUrl, { headers: { Accept: "application/json" } })
+            .then(function (r) {
+                return r.json();
+            })
+            .then(function (j) {
+                if (!polling || dismissed) {
+                    return;
+                }
+                if (j.status === "converting") {
+                    render("converting", j);
+                    pollTimer = setTimeout(poll, 2000);
+                } else if (j.status === "done") {
+                    stopPolling();
+                    if (j.url) {
+                        window.location.href = j.url;
+                    }
+                    render("done", j);
+                } else if (j.status === "failed") {
+                    stopPolling();
+                    render("failed", j);
+                } else {
+                    stopPolling();
+                    render("gone", {});
+                }
+            })
+            .catch(function () {
+                if (!polling || dismissed) {
+                    return;
+                }
+                render("network", {});
+                pollTimer = setTimeout(poll, 5000);
+            });
+    }
+
+    function startPolling() {
+        if (polling || dismissed) {
+            return;
+        }
+        polling = true;
+        render("starting", {});
+        poll();
+    }
+
+    link.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        if (polling) {
+            return;
+        }
+        dismissed = false;
+        fetch(link.href, { headers: { "X-Requested-With": "XMLHttpRequest", Accept: "application/json" } })
+            .then(function (r) {
+                return r.json().catch(function () {
+                    return {};
+                }).then(function (j) {
+                    return { ok: r.ok, status: r.status, j: j };
+                });
+            })
+            .then(function (res) {
+                if (dismissed) {
+                    return;
+                }
+                if (!res.ok) {
+                    render("error", { error: "Could not start the conversion (HTTP " + res.status + ")." });
+                    return;
+                }
+                if (res.j.status === "done") {
+                    if (res.j.url) {
+                        window.location.href = res.j.url;
+                    }
+                    render("done", res.j);
+                    return;
+                }
+                if (res.j.status === "too_many") {
+                    render("error", { error: res.j.message });
+                    return;
+                }
+                startPolling();
+            })
+            .catch(function () {
+                if (dismissed) {
+                    return;
+                }
+                render("error", { error: "Network error while starting the conversion." });
+            });
+    });
+
+    // Rehydrate after a page refresh or navigation: if a conversion for this
+    // book is still running on the server, show the toast again and resume.
+    fetch(statusUrl, { headers: { Accept: "application/json" } })
+        .then(function (r) {
+            return r.json();
+        })
+        .then(function (j) {
+            if (j && j.status === "converting") {
+                dismissed = false;
+                startPolling();
+            }
+        })
+        .catch(function () {});
+})();
+</script>
+"""
+replace_once(DETAIL, fullscreen_anchor, fullscreen_anchor + toast_ui, "PDF toast UI")
 
 # Safety net: never leave a non-compiling web.py behind (e.g. after a bad
 # configuration edit). The template patches degrade gracefully on their own,
